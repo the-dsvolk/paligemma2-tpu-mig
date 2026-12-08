@@ -7,6 +7,7 @@
 The task was to migrate an open-source PaliGemma 2 fine-tuning script from NVIDIA GPUs to Google Cloud TPU v7x, using TorchTPU (PyTorch on TPU) rather than rewriting it in JAX. The model, data pipeline, hyperparameters and throughput metrics had to stay the same, so TPU runs compare directly with GPU runs of the same script.
 
 - **Model:** [`google/paligemma2-3b-pt-224`](https://huggingface.co/google/paligemma2-3b-pt-224), loaded through Hugging Face Transformers. A SigLIP vision encoder (about 0.4B parameters) turns a 224×224 image into 256 image tokens, and a Gemma 2 2B decoder (26 layers) reads those tokens plus the text.
+- **Dataset:** the public Waymo Open Dataset, streamed from Cloud Storage with LitData.
 - **Starting point:** Google's Apache-2.0 PaliGemma fine-tuning script, grown into a custom PyTorch training loop on Hugging Face Accelerate, with optional GPU tuning: `torch.compile` on the decoder layers, FP8 through NVIDIA Transformer Engine, and fused AdamW.
 - **Target:** Cloud TPU v7x on GKE, one host (4 chips, 8 TensorCores) and a 4-host slice (16 chips), from the public TorchTPU release container.
 
