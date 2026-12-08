@@ -23,11 +23,11 @@ The task was to migrate an open-source PaliGemma 2 fine-tuning script from NVIDI
 | Processes | One per GPU | One per TensorCore, 8 per host | Each TensorCore is a separate device |
 | Launch | `torchrun` from a cluster job launcher | `python -m torch.tpu.distributed` writes the topology and rendezvous variables, then `torchrun`; one Kubernetes Indexed Job pod per host | TorchTPU needs the slice topology before start-up |
 | Data parallelism | DDP over NCCL, wrapped by Accelerate | One compiled `all_reduce` (average) over all gradients after backward | DDP gave NaN gradients on this TorchTPU release (see below) |
-| Compilation | Eager by default; optional `torch.compile` per decoder layer (Inductor, `dynamic=True`) | `torch.compile(backend="tpu", fullgraph=True, dynamic=False)` on forward plus loss; the backward comes from it through AOTAutograd. Gradient clip and AdamW compiled as a second program | XLA runs best on a few large static graphs |
-| Precision | bf16 weights through Accelerate, TF32 matmuls; optional FP8 on the Gemma MLP layers through Transformer Engine | bf16 weights with bf16 autocast; no FP8 | Transformer Engine is CUDA-only; FP8 on v7x not tried yet |
+| Compilation | Eager by default; optional `torch.compile` per decoder layer (Inductor, `dynamic=True`) | `torch.compile(backend="tpu", fullgraph=True, dynamic=False)` on forward plus loss (backward via AOTAutograd), on the gradient `all_reduce` (multi-device), and on gradient clip plus AdamW: three compiled programs per step | XLA runs best on a few large static graphs |
+| Precision | BF16 weights through Accelerate, TF32 matmuls; optional FP8 on the Gemma MLP layers through Transformer Engine | BF16 weights with BF16 autocast; no FP8 | Transformer Engine is CUDA-only; FP8 on v7x not tried yet |
 | Padding | Pad to the longest sample in each batch | Pad every sample to a fixed length (320 tokens, just above the longest sample) | A new sequence length would trigger a new compile |
 | Image-feature merge | Hugging Face `masked_scatter` | `gather` plus `torch.where`, same values and gradients | `masked_scatter`'s backward has a data-dependent output size, which TorchTPU can't compile |
-| Host syncs | Hugging Face checks the image-token count with `.item()` on every forward | Check disabled under compile (`TRANSFORMERS_DISABLE_TORCH_CHECK=1`) | `.item()` forces a device-to-host sync every step and splits the graph |
+| Host syncs | Hugging Face checks the image-token count with `.item()` on every forward | Bypassed by the custom image merge; `TRANSFORMERS_DISABLE_TORCH_CHECK=1` disables `transformers` runtime checks under compile | `.item()` forces a device-to-host sync every step and splits the graph |
 | Loss | `outputs.loss` from Hugging Face: language-model head and cross-entropy at every position | Custom loss that starts the language-model head at the last image position | Image positions never have labels, so the loss is identical, and the 257,216-wide vocabulary logits for the image positions are never computed |
 | Activation checkpointing | On: full, or selective with FP8 | Off | Crashed the TorchTPU compiler (see below) |
 | Optimizer | AdamW (optionally the fused CUDA kernel); Accelerate gradient clipping; Hugging Face linear warmup and decay scheduler | AdamW `foreach`, `capturable=True`, learning rate held in a device tensor and updated in place; same linear schedule computed on the host | A Python-float learning rate would be baked into the compiled program and force a recompile each time it changes |
@@ -52,11 +52,11 @@ The task was to migrate an open-source PaliGemma 2 fine-tuning script from NVIDI
 
 Each step runs three compiled programs. The host only feeds batches and, every few steps, reads the loss.
 
-1. **Host:** take the next batch, pad it to the fixed length, copy it to the TPU (pixel values as bf16).
+1. **Host:** take the next batch, pad it to the fixed length, copy it to the TPU (pixel values as BF16).
 2. **Program 1, forward and backward:** merge image features into the text embeddings, run the Gemma 2 decoder, apply the language-model head to text positions only, compute cross-entropy, and run the backward generated from the same graph.
 3. **Program 2, gradient all-reduce:** average every gradient across all TensorCores. Marking it SPMD-safe (`torch.tpu.distributed.spmd_safe`) lets XLA fuse the collectives into one program.
 4. **Program 3, optimizer:** clip gradients and apply AdamW, reading the learning rate from a device tensor.
-5. **Host:** write the next learning rate into that tensor. Read the loss only on logging steps, which is the only device-to-host sync.
+5. **Host:** write the next learning rate into that tensor. Read the loss and token count only on logging steps, so non-logging steps have no device-to-host syncs.
 
 ## Issues hit along the way
 
@@ -65,7 +65,7 @@ All on the public TorchTPU 0.3.0-rc1 release.
 - **Activation checkpointing crashes the compiler.** With checkpointing on, compilation aborted on a fusion in a Gemma 2 decoder layer's RMSNorm (`Check failed: rank == best_window_bounds_in_chunks.size() Cannot find a valid window`), with both libtpu 0.0.50 and 0.0.54. A minimal Gemma 2 reproduction also failed at some shapes without checkpointing, so the trigger looks shape-dependent. Checkpointing stays off, which caps the batch that fits in HBM.
 - **DDP produces NaN gradients.** With `DistributedDataParallel`, the first optimizer step turned the weights to NaN, compiled or eager, at any bucket size. An explicit `torch.distributed.all_reduce` over the same gradients trains correctly, and was also faster.
 - **Every host gets `NODE_RANK` 0 on GKE.** `torch.tpu.distributed` ranks hosts by the coordinates of their TPU devices, but each pod sees only its own chips and reports `[0, 0, 0]`, so every host becomes node 0 and the rendezvous hangs. The fix is to set `NODE_RANK` from the Indexed Job's completion index.
-- **Hugging Face PaliGemma syncs with the host under compile.** `get_placeholder_mask` calls `.item()` on the image-token count. Without `fullgraph` that splits the forward into several graphs; with it, the step syncs every iteration. The processor already guarantees the count, so the check is disabled for compiled runs, and a test asserts the graph has no host syncs.
+- **Hugging Face PaliGemma syncs with the host under compile.** `get_placeholder_mask` calls `.item()` on the image-token count. Without `fullgraph` that splits the forward into several graphs; with it, the step syncs every iteration. Setting `TRANSFORMERS_DISABLE_TORCH_CHECK=1` avoids the sync, and the custom image merge bypasses `get_placeholder_mask` altogether; a test asserts the compiled graph has no host syncs.
 - **The base image ships an older libtpu.** Installing a newer libtpu on top of the pinned image was faster on this model.
 - **Forked data-loader workers and libtpu.** Workers forked after the TPU starts can re-acquire the libtpu lockfile, so the port runs with zero workers. Workers started with `spawn` should avoid this; not tried yet.
 

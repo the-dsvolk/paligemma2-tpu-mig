@@ -48,8 +48,8 @@ Both machines have 4 accelerators, so per-machine and per-chip ratios are the sa
 | HBM | 744 GB | 768 GiB |
 | HBM bandwidth | 32 TB/s | 29.5 TB/s |
 | vCPUs | 140 (Arm, Grace) | 224 (x86) |
-| Host RAM | 884 GB | 960 GiB |
-| Max network bandwidth | 2,000 Gbps | 400 Gbps (traffic inside a slice uses ICI instead) |
+| Host RAM | 884 GB | 960 GB |
+| Max network bandwidth | 2,000 Gbps (4 × 400 Gbps RDMA + 400 Gbps host) | 400 Gbps (traffic inside a slice uses ICI instead) |
 
 ## Host memory and topology
 
@@ -57,7 +57,7 @@ HBM is effectively equal between the two chips. They differ in how fast each chi
 
 ### Host memory: similar size, but GB200 reaches it much faster
 
-- A GB200 machine has 884 GB of host RAM; a v7x machine has 960 GiB.
+- A GB200 machine has 884 GB of host RAM; a v7x machine has 960 GB.
 - On GB200, Grace CPU memory is cache-coherent with the GPUs over NVLink-C2C at 900 GB/s per Grace CPU, shared by its two GPUs.
 - v7x hosts connect to their four chips over PCIe. Google doesn't publish the rate; PCIe Gen5 x16 tops out at 128 GB/s.
 - This matters when offloading optimizer state or activations to host RAM. Activation offload is the main alternative to recomputing activations in the backward pass.
