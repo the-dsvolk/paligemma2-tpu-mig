@@ -30,12 +30,13 @@ The task was to migrate an open-source PaliGemma 2 fine-tuning script from NVIDI
 | Host syncs | Hugging Face checks the image-token count with `.item()` on every forward | Bypassed by the custom image merge; `TRANSFORMERS_DISABLE_TORCH_CHECK=1` disables `transformers` runtime checks under compile | `.item()` forces a device-to-host sync every step and splits the graph |
 | Loss | `outputs.loss` from Hugging Face: language-model head and cross-entropy at every position | Custom loss that starts the language-model head at the last image position | Image positions never have labels, so the loss is identical, and the 257,216-wide vocabulary logits for the image positions are never computed |
 | Activation checkpointing | On: full, or selective with FP8 | Off | Crashed the TorchTPU compiler (see below) |
-| Optimizer | AdamW (optionally the fused CUDA kernel); Accelerate gradient clipping; Hugging Face linear warmup and decay scheduler | AdamW `foreach`, `capturable=True`, learning rate held in a device tensor and updated in place; same linear schedule computed on the host | A Python-float learning rate would be baked into the compiled program and force a recompile each time it changes |
+| Optimizer | AdamW (optionally the fused CUDA kernel); Accelerate gradient clipping; Hugging Face linear warmup and decay scheduler | Fused AdamW (`fused=True`, `capturable=True`), learning rate held in a device tensor and updated in place; same linear schedule computed on the host | A Python-float learning rate would be baked into the compiled program and force a recompile each time it changes; fused AdamW cuts optimizer step time |
 | Model checkpoints | Async distributed checkpoints to cloud storage (NVIDIA Resiliency Extension) | Removed | Out of scope for a throughput port; CUDA-specific |
 | Fault tolerance | NVIDIA Resiliency Extension heartbeats | Removed | CUDA-specific |
 | Experiment tracking | Weights & Biases | No-op tracer that keeps the call sites; metrics go to the job log | The W&B client in use didn't support Python 3.14 yet |
-| Data loading | LitData streaming, 4 worker processes | Same LitData pipeline, 0 workers | Workers forked after TPU start-up can grab the libtpu lockfile |
+| Data loading | LitData streaming, 4 worker processes | Same LitData pipeline, 0 worker processes plus a background prefetch thread | Workers forked after TPU start-up can grab the libtpu lockfile; a background thread overlaps data prep with the device step without forking |
 | Metrics | Samples/s, and TFLOP/s per device counted as 7 × parameters × 512 tokens | Samples/s, plus samples/s per chip, non-padding tokens/s, and TFLOP/s counted as 6 × parameters × padded length (7× with recompute) with MFU against the device's peak; compile warm-up steps excluded | Samples/s per chip is the number that compares across platforms; TFLOP/s depends on each side's padding and recompute |
+| MFU | ~15% stock / ~23% tuned on GB200 (4 GPUs); ~19% stock / ~27% tuned on H100 (8 GPUs) | ~36% on TPU v7x (4 chips; ~35% counting the vision tower at 256 tokens) | Same formula on both sides (6 × parameters × sequence length against dense BF16 peak, ~306 tokens on GPU vs 320 padded on TPU; tuned GPU runs use FP8 on the MLP layers). Full-step compilation, no recomputation, prefix-sliced loss, fused AdamW and background prefetch drive the TPU figure |
 | Tests | None for the training loop | CPU tests: loss and gradients match Hugging Face, every parameter gets a gradient, the compiled step is one graph with static shapes and no host syncs | A silent graph break or host sync costs speed without failing the run |
 | Size of the training script | About 1,250 lines, plus a 2,000-line checkpoint module | About 600 lines, plus an 80-line loss module | Less to carry to a new backend |
 
@@ -52,7 +53,7 @@ The task was to migrate an open-source PaliGemma 2 fine-tuning script from NVIDI
 
 Each step runs three compiled programs. The host only feeds batches and, every few steps, reads the loss.
 
-1. **Host:** take the next batch, pad it to the fixed length, copy it to the TPU (pixel values as BF16).
+1. **Host:** a background thread pulls and pads the next batch to the fixed length while the TPU runs; the main thread copies it to the TPU (pixel values as BF16).
 2. **Program 1, forward and backward:** merge image features into the text embeddings, run the Gemma 2 decoder, apply the language-model head to text positions only, compute cross-entropy, and run the backward generated from the same graph.
 3. **Program 2, gradient all-reduce:** average every gradient across all TensorCores. Marking it SPMD-safe (`torch.tpu.distributed.spmd_safe`) lets XLA fuse the collectives into one program.
 4. **Program 3, optimizer:** clip gradients and apply AdamW, reading the learning rate from a device tensor.
@@ -67,11 +68,11 @@ All on the public TorchTPU 0.3.0-rc1 release.
 - **Every host gets `NODE_RANK` 0 on GKE.** `torch.tpu.distributed` ranks hosts by the coordinates of their TPU devices, but each pod sees only its own chips and reports `[0, 0, 0]`, so every host becomes node 0 and the rendezvous hangs. The fix is to set `NODE_RANK` from the Indexed Job's completion index.
 - **Hugging Face PaliGemma syncs with the host under compile.** `get_placeholder_mask` calls `.item()` on the image-token count. Without `fullgraph` that splits the forward into several graphs; with it, the step syncs every iteration. Setting `TRANSFORMERS_DISABLE_TORCH_CHECK=1` avoids the sync, and the custom image merge bypasses `get_placeholder_mask` altogether; a test asserts the compiled graph has no host syncs.
 - **The base image ships an older libtpu.** Installing a newer libtpu on top of the pinned image was faster on this model.
-- **Forked data-loader workers and libtpu.** Workers forked after the TPU starts can re-acquire the libtpu lockfile, so the port runs with zero workers. Workers started with `spawn` should avoid this; not tried yet.
+- **Forked data-loader workers and libtpu.** Workers forked after the TPU starts can re-acquire the libtpu lockfile, so the port runs with zero worker processes and overlaps batch prep with a background prefetch thread instead. Workers started with `spawn` should also avoid the lockfile issue; not tried yet.
 
 ## Results
 
-Not published yet.
+Full throughput results are not published yet.
 
 ## References
 
