@@ -1,0 +1,3 @@
+title: PaliGemma 2 on Cloud TPU
+description: Migrating an open-source PaliGemma 2 fine-tuning script from NVIDIA GPUs to Cloud TPU v7x
+theme: jekyll-theme-minimal
